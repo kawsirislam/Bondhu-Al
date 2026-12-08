@@ -1,22 +1,47 @@
 
-name: Build Bondhu AI APK
+name: Build Bondhu AI APK and ZIP
 
 on:
   workflow_dispatch:
   push:
     branches:
       - main
+      - master
 
 permissions:
   contents: read
 
+concurrency:
+  group: bondhu-ai-build-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   build:
+    name: Build Android APK
     runs-on: ubuntu-latest
 
     steps:
       - name: Checkout Repository
         uses: actions/checkout@v4
+
+      - name: Verify Android Project
+        run: |
+          if [ ! -f settings.gradle ]; then
+            echo "ERROR: settings.gradle missing!"
+            exit 1
+          fi
+
+          if [ ! -f app/build.gradle ]; then
+            echo "ERROR: app/build.gradle missing!"
+            exit 1
+          fi
+
+          if [ ! -f gradlew ]; then
+            echo "ERROR: gradlew missing!"
+            exit 1
+          fi
+
+          echo "Android project verified."
 
       - name: Set up JDK 17
         uses: actions/setup-java@v4
@@ -24,39 +49,178 @@ jobs:
           distribution: temurin
           java-version: '17'
 
+      - name: Setup Android SDK
+        uses: android-actions/setup-android@v3
+
       - name: Setup Gradle
         uses: gradle/actions/setup-gradle@v4
 
-      - name: Verify Firebase Config
+      - name: Create Firebase Configuration
+        env:
+          GOOGLE_SERVICES_JSON: ${{ secrets.GOOGLE_SERVICES_JSON }}
         run: |
-          if [ ! -f app/google-services.json ]; then
-            echo "ERROR: app/google-services.json not found!"
+          set -e
+
+          if [ -z "$GOOGLE_SERVICES_JSON" ]; then
+            echo "ERROR: GOOGLE_SERVICES_JSON secret is missing!"
             exit 1
           fi
-          echo "Firebase configuration found."
 
-      - name: Grant Gradle Permission
-        run: chmod +x gradlew
+          mkdir -p app
 
-      - name: Build APK
-        run: ./gradlew --no-daemon assembleDebug
+          printf '%s' "$GOOGLE_SERVICES_JSON" \
+            > app/google-services.json
+
+          python3 - <<'PY'
+          import json
+          import sys
+
+          path = "app/google-services.json"
+
+          try:
+              with open(path, encoding="utf-8") as f:
+                  data = json.load(f)
+
+              project = data["project_info"]["project_id"]
+
+              packages = [
+                  c["client_info"]["android_client_info"]["package_name"]
+                  for c in data["client"]
+              ]
+
+              if project != "startup-notify-8b116":
+                  raise ValueError("Firebase Project ID does not match.")
+
+              if "com.bondhuai.app" not in packages:
+                  raise ValueError("Android package name does not match.")
+
+              print("Firebase JSON validated successfully.")
+
+          except Exception as e:
+              print("Firebase validation failed:", str(e))
+              sys.exit(1)
+          PY
+
+      - name: Prepare Gradle Wrapper
+        run: |
+          chmod +x gradlew
+          ./gradlew --version
+
+      - name: Build Debug APK
+        run: |
+          ./gradlew \
+            --no-daemon \
+            --stacktrace \
+            clean assembleDebug
+
+      - name: Verify APK
+        run: |
+          APK="app/build/outputs/apk/debug/app-debug.apk"
+
+          if [ ! -s "$APK" ]; then
+            echo "ERROR: APK was not generated!"
+            exit 1
+          fi
+
+          echo "APK successfully generated."
+          ls -lh "$APK"
+
+      - name: Create Complete Android Studio ZIP
+        run: |
+          python3 - <<'PY'
+          import os
+          import zipfile
+
+          source = "."
+          output = os.path.join(
+              os.environ["RUNNER_TEMP"],
+              "Bondhu-AI-Android-Studio.zip"
+          )
+
+          excluded_dirs = {
+              ".git",
+              ".gradle",
+              ".idea",
+              "build",
+              "__pycache__"
+          }
+
+          excluded_files = {
+              ".DS_Store"
+          }
+
+          count = 0
+
+          with zipfile.ZipFile(
+              output, "w", zipfile.ZIP_DEFLATED
+          ) as z:
+              for root, dirs, files in os.walk(source):
+                  dirs[:] = [
+                      d for d in dirs
+                      if d not in excluded_dirs
+                      and not (root == "." and d == "Bondhu-AI-Android-Studio.zip")
+                  ]
+
+                  for name in files:
+                      if name in excluded_files:
+                          continue
+
+                      if name.endswith(".apk"):
+                          continue
+
+                      path = os.path.join(root, name)
+
+                      if path.startswith("./"):
+                          arcname = path[2:]
+                      else:
+                          arcname = path
+
+                      info = zipfile.ZipInfo.from_file(path, arcname)
+
+                      if name == "gradlew":
+                          info.external_attr = 0o755 << 16
+
+                      with open(path, "rb") as f:
+                          z.writestr(info, f.read())
+
+                      count += 1
+
+          with zipfile.ZipFile(output, "r") as z:
+              bad = z.testzip()
+              if bad:
+                  raise RuntimeError("ZIP verification failed: " + bad)
+
+              names = z.namelist()
+
+              required = [
+                  "settings.gradle",
+                  "app/build.gradle",
+                  "app/src/main/AndroidManifest.xml",
+                  "gradlew",
+                  "app/google-services.json"
+              ]
+
+              for item in required:
+                  if item not in names:
+                      raise RuntimeError("ZIP missing: " + item)
+
+          print("ZIP verified successfully.")
+          print("Files packaged:", count)
+          print("Output:", output)
+          PY
 
       - name: Upload APK
         uses: actions/upload-artifact@v4
         with:
           name: Bondhu-AI-APK
-          path: app/build/outputs/apk/debug/*.apk
+          path: app/build/outputs/apk/debug/app-debug.apk
           if-no-files-found: error
+          retention-days: 30
 
-      - name: Create Android Studio ZIP
-        run: |
-          zip -r Bondhu-AI-Android-Studio.zip . \
-            -x ".git/*" \
-            -x ".gradle/*" \
-            -x "app/build/*"
-
-      - name: Upload Source ZIP
+      - name: Upload Android Studio ZIP
         uses: actions/upload-artifact@v4
         with:
-          name: Bondhu-AI-Android-Studio-Source
-          path: Bondhu-AI-Android-Studio.zip
+          name: Bondhu-AI-Android-Studio
+          path: ${{ runner.temp }}/Bondhu-AI-Android-Studio.zip
+          if-no-files-found: error
+          retention-days: 30
