@@ -11,8 +11,13 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: bondhu-ai-build-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   build:
+    name: Build Bondhu AI
     runs-on: ubuntu-latest
 
     steps:
@@ -21,13 +26,15 @@ jobs:
 
       - name: Find Android Project
         id: project
+        shell: bash
         run: |
           python3 - <<'PY'
           import os
           import zipfile
           from pathlib import Path
 
-          workspace = Path.cwd()
+          root = Path.cwd()
+          found = None
 
           def valid(p):
               return (
@@ -35,138 +42,266 @@ jobs:
                   or (p / "settings.gradle.kts").is_file()
               ) and (p / "app/build.gradle").is_file()
 
-          found = None
-
-          for p in workspace.rglob("settings.gradle"):
-              if ".git" in p.parts:
+          for settings in list(root.rglob("settings.gradle")) + list(root.rglob("settings.gradle.kts")):
+              if ".git" in settings.parts:
                   continue
-              candidate = p.parent
-              if valid(candidate):
-                  found = candidate
+              if valid(settings.parent):
+                  found = settings.parent
                   break
 
           if found is None:
-              for p in workspace.rglob("settings.gradle.kts"):
-                  if ".git" in p.parts:
-                      continue
-                  candidate = p.parent
-                  if valid(candidate):
-                      found = candidate
-                      break
-
-          if found is None:
-              for archive in workspace.rglob("*.zip"):
+              for archive in root.rglob("*.zip"):
                   if ".git" in archive.parts:
                       continue
+
                   try:
                       with zipfile.ZipFile(archive) as z:
                           names = set(z.namelist())
-                          prefixes = set()
+                          prefix = None
 
                           for name in names:
                               if name.endswith("settings.gradle") or name.endswith("settings.gradle.kts"):
-                                  prefixes.add(str(Path(name).parent))
+                                  candidate = str(Path(name).parent)
+                                  candidate = "" if candidate == "." else candidate + "/"
 
-                          for prefix in prefixes:
-                              prefix = "" if prefix == "." else prefix + "/"
-                              if prefix + "app/build.gradle" in names:
-                                  target = workspace / "_android_project"
-                                  target.mkdir(exist_ok=True)
-                                  z.extractall(target)
-
-                                  for s in target.rglob("settings.gradle"):
-                                      if valid(s.parent):
-                                          found = s.parent
-                                          break
-
-                                  if found is None:
-                                      for s in target.rglob("settings.gradle.kts"):
-                                          if valid(s.parent):
-                                              found = s.parent
-                                              break
-
-                                  if found:
+                                  if candidate + "app/build.gradle" in names:
+                                      prefix = candidate
                                       break
-                  except zipfile.BadZipFile:
-                      continue
 
-                  if found:
-                      break
+                          if prefix is None:
+                              continue
+
+                          target = root / "_android_project"
+                          target.mkdir(exist_ok=True)
+
+                          for name in names:
+                              if not name.startswith(prefix):
+                                  continue
+                              relative = name[len(prefix):]
+                              if not relative:
+                                  continue
+
+                              destination = (target / relative).resolve()
+                              if target.resolve() not in destination.parents and destination != target.resolve():
+                                  raise ValueError("Unsafe ZIP path")
+
+                              if name.endswith("/"):
+                                  destination.mkdir(parents=True, exist_ok=True)
+                              else:
+                                  destination.parent.mkdir(parents=True, exist_ok=True)
+                                  with z.open(name) as src, open(destination, "wb") as dst:
+                                      dst.write(src.read())
+
+                          if valid(target):
+                              found = target
+                              break
+
+                  except (zipfile.BadZipFile, OSError, ValueError) as e:
+                      print("ZIP skipped:", archive.name, str(e))
 
           if found is None:
               print("ERROR: Android project not found.")
-              print("Repository files:")
-              for p in list(workspace.iterdir()):
+              print("Repository root contents:")
+              for p in root.iterdir():
                   print(p.name)
               raise SystemExit(1)
 
-          print("Android project found:", found)
+          found = found.resolve()
+          print("Android project:", found)
+
           with open(os.environ["GITHUB_OUTPUT"], "a") as f:
               f.write("dir=" + str(found) + "\n")
           PY
 
-      - name: Set up Java 17
+      - name: Set up JDK 17
         uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: '17'
 
-      - name: Setup Android SDK
-        uses: android-actions/setup-android@v3
+      - name: Prepare Android SDK
+        shell: bash
+        run: |
+          set -e
+
+          SDK="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
+
+          if [ ! -d "$SDK" ]; then
+            echo "ERROR: Android SDK directory not found: $SDK"
+            exit 1
+          fi
+
+          SDKMANAGER=$(find "$SDK/cmdline-tools" \
+            -type f -name sdkmanager 2>/dev/null | head -n 1)
+
+          if [ -z "$SDKMANAGER" ]; then
+            echo "ERROR: sdkmanager not found in Android SDK."
+            exit 1
+          fi
+
+          echo "Using SDK: $SDK"
+          echo "Using sdkmanager: $SDKMANAGER"
+
+          yes | "$SDKMANAGER" --sdk_root="$SDK" --licenses || true
+
+          "$SDKMANAGER" --sdk_root="$SDK" \
+            "platform-tools" \
+            "platforms;android-34" \
+            "build-tools;34.0.0"
+
+          echo "ANDROID_HOME=$SDK" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$SDK" >> "$GITHUB_ENV"
 
       - name: Setup Gradle
         uses: gradle/actions/setup-gradle@v4
 
-      - name: Create Firebase JSON
+      - name: Create Firebase Configuration
         working-directory: ${{ steps.project.outputs.dir }}
         env:
           GOOGLE_SERVICES_JSON: ${{ secrets.GOOGLE_SERVICES_JSON }}
+        shell: bash
         run: |
           set -e
 
           if [ -z "$GOOGLE_SERVICES_JSON" ]; then
-            echo "ERROR: Firebase Secret missing!"
+            echo "ERROR: GOOGLE_SERVICES_JSON secret missing!"
             exit 1
           fi
 
           mkdir -p app
+
           printf '%s' "$GOOGLE_SERVICES_JSON" > app/google-services.json
 
-          python3 -m json.tool app/google-services.json > /dev/null
+          python3 - <<'PY'
+          import json
+          import sys
 
-          echo "Firebase JSON verified."
+          try:
+              with open("app/google-services.json", encoding="utf-8") as f:
+                  data = json.load(f)
 
-      - name: Verify Project
+              project = data["project_info"]["project_id"]
+
+              packages = [
+                  c["client_info"]["android_client_info"]["package_name"]
+                  for c in data["client"]
+              ]
+
+              if project != "startup-notify-8b116":
+                  raise ValueError("Wrong Firebase Project ID")
+
+              if "com.bondhuai.app" not in packages:
+                  raise ValueError("Wrong Android package name")
+
+              print("Firebase configuration verified.")
+
+          except Exception as e:
+              print("Firebase error:", str(e))
+              sys.exit(1)
+          PY
+
+      - name: Verify Android Project
         working-directory: ${{ steps.project.outputs.dir }}
         run: |
+          set -e
+
+          test -f settings.gradle
+          test -f build.gradle
           test -f app/build.gradle
           test -f app/src/main/AndroidManifest.xml
           test -f gradlew
+          test -f gradle/wrapper/gradle-wrapper.jar
+          test -f gradle/wrapper/gradle-wrapper.properties
+
           chmod +x gradlew
 
-          echo "Android project verified."
+          echo "Project verification successful."
 
-      - name: Build APK
+      - name: Build Debug APK
         working-directory: ${{ steps.project.outputs.dir }}
         run: |
-          ./gradlew --no-daemon --stacktrace clean assembleDebug
+          ./gradlew \
+            --no-daemon \
+            --stacktrace \
+            clean assembleDebug
 
       - name: Verify APK
         working-directory: ${{ steps.project.outputs.dir }}
         run: |
-          test -s app/build/outputs/apk/debug/app-debug.apk
-          echo "APK generated successfully."
+          APK="app/build/outputs/apk/debug/app-debug.apk"
+
+          if [ ! -s "$APK" ]; then
+            echo "ERROR: APK not generated!"
+            exit 1
+          fi
+
+          echo "APK successfully generated."
+          ls -lh "$APK"
 
       - name: Create Android Studio ZIP
         working-directory: ${{ steps.project.outputs.dir }}
         run: |
-          zip -r "$RUNNER_TEMP/Bondhu-AI-Android-Studio.zip" . \
-            -x ".git/*" \
-            -x ".gradle/*" \
-            -x "*/build/*" \
-            -x "Bondhu-AI-Android-Studio.zip"
+          python3 - <<'PY'
+          import os
+          import zipfile
 
-          unzip -t "$RUNNER_TEMP/Bondhu-AI-Android-Studio.zip"
+          output = os.path.join(
+              os.environ["RUNNER_TEMP"],
+              "Bondhu-AI-Android-Studio.zip"
+          )
+
+          excluded = {
+              ".git",
+              ".gradle",
+              ".idea",
+              "build",
+              "__pycache__"
+          }
+
+          with zipfile.ZipFile(output, "w", zipfile.ZIP_DEFLATED) as z:
+              for root, dirs, files in os.walk("."):
+                  dirs[:] = [
+                      d for d in dirs
+                      if d not in excluded
+                  ]
+
+                  for name in files:
+                      if name.endswith(".apk"):
+                          continue
+
+                      path = os.path.join(root, name)
+                      arcname = os.path.relpath(path, ".")
+
+                      info = zipfile.ZipInfo.from_file(path, arcname)
+
+                      if name == "gradlew":
+                          info.external_attr = 0o755 << 16
+
+                      with open(path, "rb") as f:
+                          z.writestr(info, f.read())
+
+          with zipfile.ZipFile(output, "r") as z:
+              bad = z.testzip()
+              if bad:
+                  raise RuntimeError("ZIP verification failed: " + bad)
+
+              names = z.namelist()
+
+              required = [
+                  "settings.gradle",
+                  "build.gradle",
+                  "app/build.gradle",
+                  "app/google-services.json",
+                  "gradlew"
+              ]
+
+              for item in required:
+                  if item not in names:
+                      raise RuntimeError("Missing ZIP file: " + item)
+
+          print("Android Studio ZIP verified.")
+          print("ZIP size:", os.path.getsize(output))
+          PY
 
       - name: Upload APK
         uses: actions/upload-artifact@v4
@@ -174,6 +309,7 @@ jobs:
           name: Bondhu-AI-APK
           path: ${{ steps.project.outputs.dir }}/app/build/outputs/apk/debug/app-debug.apk
           if-no-files-found: error
+          retention-days: 30
 
       - name: Upload Android Studio ZIP
         uses: actions/upload-artifact@v4
@@ -181,3 +317,4 @@ jobs:
           name: Bondhu-AI-Android-Studio
           path: ${{ runner.temp }}/Bondhu-AI-Android-Studio.zip
           if-no-files-found: error
+          retention-days: 30
