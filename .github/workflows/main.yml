@@ -1,5 +1,5 @@
 
-name: Bondhu AI - Secure APK Release
+name: Bondhu AI - Secure Official Release
 
 on:
   push:
@@ -10,13 +10,13 @@ on:
   workflow_dispatch:
     inputs:
       version_name:
-        description: "Optional higher version name"
+        description: "Optional higher version name (blank = automatic)"
         required: false
         type: string
         default: ""
 
       web_url:
-        description: "Optional HTTPS website URL"
+        description: "Optional HTTPS website URL (blank = preserve current)"
         required: false
         type: string
         default: ""
@@ -30,178 +30,104 @@ concurrency:
 
 jobs:
   build:
-    name: Build, Sign, Verify and Release Bondhu AI
+    name: Build, Sign, Verify and Publish
     runs-on: ubuntu-latest
     timeout-minutes: 45
 
     steps:
+
+      # 1. Checkout
       - name: Checkout Repository
         uses: actions/checkout@v4
         with:
           fetch-depth: 0
 
-      # 1. Find project directly or inside ZIP
-      - name: Locate or Extract Android Project
+      # 2. Find the actual Android project
+      - name: Locate Android Project
         id: project
         shell: bash
         run: |
           set -euo pipefail
 
-          python3 - <<'PY'
-          import os
-          import shutil
-          import zipfile
-          from pathlib import Path, PurePosixPath
+          if [ -f "android_app/app/build.gradle" ]; then
+            DIR="android_app"
+          elif [ -f "app/build.gradle" ]; then
+            DIR="."
+          else
+            echo "ERROR: Android project not found."
+            find . -maxdepth 4 -type f \
+              \( -name build.gradle -o -name settings.gradle \)
+            exit 1
+          fi
 
-          root = Path.cwd()
+          test -f "$DIR/settings.gradle"
+          test -f "$DIR/build.gradle"
+          test -f "$DIR/app/build.gradle"
+          test -f "$DIR/gradlew"
+          test -f "$DIR/scripts/next-version.py"
+          test -f "$DIR/scripts/verify-apk-update.sh"
 
-          def valid(p):
-              return (
-                  (p / "settings.gradle").is_file()
-                  or (p / "settings.gradle.kts").is_file()
-              ) and (
-                  (p / "app/build.gradle").is_file()
-                  or (p / "app/build.gradle.kts").is_file()
-              ) and (p / "scripts/next-version.py").is_file() \
-                and (p / "scripts/verify-apk-update.sh").is_file()
+          echo "dir=$DIR" >> "$GITHUB_OUTPUT"
 
-          found = None
+          echo "Android project verified: $DIR"
 
-          # Search existing Android project directories.
-          for current, dirs, files in os.walk(root):
-              dirs[:] = [
-                  d for d in dirs
-                  if d not in [".git", ".gradle", "build"]
-              ]
-
-              p = Path(current)
-
-              if valid(p):
-                  found = p.resolve()
-                  break
-
-          # If not found, search ZIP archives.
-          if found is None:
-              for archive in root.rglob("*.zip"):
-                  if ".git" in archive.parts:
-                      continue
-
-                  try:
-                      with zipfile.ZipFile(archive) as z:
-                          names = z.namelist()
-                          name_set = set(names)
-                          prefix = None
-
-                          for name in names:
-                              if name.endswith((
-                                  "settings.gradle",
-                                  "settings.gradle.kts"
-                              )):
-                                  parent = str(PurePosixPath(name).parent)
-                                  candidate = (
-                                      "" if parent == "."
-                                      else parent + "/"
-                                  )
-
-                                  if (
-                                      candidate + "app/build.gradle"
-                                      in name_set
-                                      or candidate + "app/build.gradle.kts"
-                                      in name_set
-                                  ):
-                                      prefix = candidate
-                                      break
-
-                          if prefix is None:
-                              continue
-
-                          target = (
-                              Path(os.environ["RUNNER_TEMP"])
-                              / "bondhu-android-project"
-                          )
-
-                          if target.exists():
-                              shutil.rmtree(target)
-
-                          target.mkdir(parents=True)
-
-                          for info in z.infolist():
-                              name = info.filename
-
-                              if not name.startswith(prefix):
-                                  continue
-
-                              relative = name[len(prefix):]
-
-                              if not relative:
-                                  continue
-
-                              path = PurePosixPath(relative)
-
-                              if path.is_absolute() or ".." in path.parts:
-                                  raise ValueError("Unsafe ZIP path")
-
-                              if info.is_dir():
-                                  continue
-
-                              destination = target.joinpath(*path.parts)
-                              destination.parent.mkdir(
-                                  parents=True,
-                                  exist_ok=True
-                              )
-
-                              with z.open(info) as src:
-                                  with destination.open("wb") as dst:
-                                      shutil.copyfileobj(src, dst)
-
-                          if valid(target):
-                              found = target.resolve()
-                              print("Extracted from:", archive.name)
-                              break
-
-                  except (zipfile.BadZipFile, OSError, ValueError) as e:
-                      print("ZIP skipped:", archive.name, str(e))
-
-          if found is None:
-              print("Repository root:")
-              for item in root.iterdir():
-                  print(" -", item.name)
-
-              raise SystemExit(
-                  "ERROR: Android project not found. "
-                  "Check project folder and ZIP contents."
-              )
-
-          print("Android project found:", found)
-
-          with open(os.environ["GITHUB_OUTPUT"], "a") as f:
-              f.write("dir=" + str(found) + "\n")
-          PY
-
-      # 2. Java and Android SDK
-      - name: Setup Java 17
+      # 3. Java
+      - name: Setup JDK 17
         uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: "17"
 
+      # 4. Android SDK
+      # Do not use setup-android action here.
+      # GitHub Ubuntu runner already provides Android SDK.
+      # Install only supported packages, never deprecated "tools".
       - name: Setup Android SDK
-        uses: android-actions/setup-android@v3
-
-      - name: Install Android SDK Components
         shell: bash
         run: |
           set -euo pipefail
 
-          sdkmanager --install \
+          SDK="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+
+          if [ ! -d "$SDK" ]; then
+            echo "ERROR: Android SDK not found: $SDK"
+            exit 1
+          fi
+
+          SDKMANAGER="$(
+            find "$SDK/cmdline-tools" \
+              -type f -name sdkmanager 2>/dev/null |
+            sort -V | tail -n 1
+          )"
+
+          if [ -z "$SDKMANAGER" ]; then
+            echo "ERROR: sdkmanager not found."
+            exit 1
+          fi
+
+          echo "SDK: $SDK"
+          echo "SDK Manager: $SDKMANAGER"
+
+          "$SDKMANAGER" --sdk_root="$SDK" --licenses \
+            < /dev/null || true
+
+          "$SDKMANAGER" \
+            --sdk_root="$SDK" \
+            --install \
             "platform-tools" \
             "platforms;android-34" \
             "build-tools;34.0.0"
 
-          echo "$ANDROID_HOME/build-tools/34.0.0" >> "$GITHUB_PATH"
+          echo "ANDROID_HOME=$SDK" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$SDK" >> "$GITHUB_ENV"
 
-      # 3. Project verification
-      - name: Verify Android Project
+          echo "$SDK/platform-tools" >> "$GITHUB_PATH"
+          echo "$SDK/build-tools/34.0.0" >> "$GITHUB_PATH"
+
+          echo "Android SDK setup successful."
+
+      # 5. Project validation
+      - name: Verify Project Files
         working-directory: ${{ steps.project.outputs.dir }}
         shell: bash
         run: |
@@ -213,16 +139,20 @@ jobs:
           test -f app/src/main/AndroidManifest.xml
           test -f gradlew
           test -f gradle/wrapper/gradle-wrapper.jar
+          test -f scripts/next-version.py
+          test -f scripts/verify-apk-update.sh
 
-          chmod +x gradlew scripts/*.sh
+          chmod +x gradlew
+          chmod +x scripts/*.sh
 
           grep -q 'applicationId "com.bondhuai.app"' \
             app/build.gradle
 
-          echo "Android project verified."
+          echo "Package: com.bondhuai.app"
+          echo "Project validation passed."
 
-      # 4. Validate secrets
-      - name: Validate Permanent Signing Secrets
+      # 6. Check all six GitHub Secrets
+      - name: Validate GitHub Secrets
         id: signing
         env:
           KS_B64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
@@ -230,41 +160,56 @@ jobs:
           KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
           KEY_PASS: ${{ secrets.ANDROID_KEY_PASSWORD }}
           EXPECTED_CERT: ${{ secrets.BONDHU_APK_SIGNING_SHA256 }}
+          FIREBASE_RAW: ${{ secrets.GOOGLE_SERVICES_JSON }}
+          FIREBASE_B64: ${{ secrets.GOOGLE_SERVICES_JSON_BASE64 }}
         shell: bash
         run: |
           set -euo pipefail
 
-          for VALUE in \
-            "$KS_B64" \
-            "$KS_PASS" \
-            "$KEY_ALIAS" \
-            "$KEY_PASS" \
-            "$EXPECTED_CERT"
+          for NAME in \
+            ANDROID_KEYSTORE_BASE64 \
+            ANDROID_KEYSTORE_PASSWORD \
+            ANDROID_KEY_ALIAS \
+            ANDROID_KEY_PASSWORD \
+            BONDHU_APK_SIGNING_SHA256
           do
+            case "$NAME" in
+              ANDROID_KEYSTORE_BASE64) VALUE="$KS_B64" ;;
+              ANDROID_KEYSTORE_PASSWORD) VALUE="$KS_PASS" ;;
+              ANDROID_KEY_ALIAS) VALUE="$KEY_ALIAS" ;;
+              ANDROID_KEY_PASSWORD) VALUE="$KEY_PASS" ;;
+              BONDHU_APK_SIGNING_SHA256) VALUE="$EXPECTED_CERT" ;;
+            esac
+
             if [ -z "$VALUE" ]; then
-              echo "ERROR: Required signing secret is missing."
+              echo "ERROR: Missing Secret: $NAME"
               exit 1
             fi
           done
 
-          CLEAN_CERT="$(
+          if [ -z "$FIREBASE_RAW" ] && [ -z "$FIREBASE_B64" ]; then
+            echo "ERROR: Missing Firebase Secret."
+            exit 1
+          fi
+
+          ACTUAL_EXPECTED="$(
             printf '%s' "$EXPECTED_CERT" |
             tr '[:lower:]' '[:upper:]' |
-            tr -d '[:space:]'
+            tr -d ':[:space:]'
           )"
 
-          EXPECTED="96D8FEF86EC4A57A2580949640EFE465F8B63EA349C291EB415DA55E548932F5"
+          PINNED="96D8FEF8E6C4A57A2580949640EFE465F8B63EA349C291EB415DA55E548932F5"
 
-          if [ "$CLEAN_CERT" != "$EXPECTED" ]; then
+          if [ "$ACTUAL_EXPECTED" != "$PINNED" ]; then
             echo "ERROR: Expected original certificate mismatch."
             exit 1
           fi
 
-          echo "expected_cert=$CLEAN_CERT" >> "$GITHUB_OUTPUT"
+          echo "expected_cert=$PINNED" >> "$GITHUB_OUTPUT"
 
-          echo "Signing secrets validated."
+          echo "All six configuration entries verified."
 
-      # 5. Restore old keystore and detect its actual format
+      # 7. Detect the original Keystore format
       - name: Restore and Verify Original Keystore
         id: keystore
         env:
@@ -280,8 +225,8 @@ jobs:
 
           DIR="${{ steps.project.outputs.dir }}"
 
-          KS_PATH="$DIR/app/release-keystore.jks"
-          PROPS_PATH="$DIR/app/bondhu-signing.properties"
+          KS_PATH="$GITHUB_WORKSPACE/$DIR/app/release-keystore.jks"
+          PROPS_PATH="$GITHUB_WORKSPACE/$DIR/app/bondhu-signing.properties"
 
           printf '%s' "$KS_B64" |
             base64 --decode > "$KS_PATH"
@@ -291,23 +236,25 @@ jobs:
           DETECTED_TYPE=""
 
           for TYPE in JKS PKCS12; do
+
             if keytool -list -v \
               -storetype "$TYPE" \
               -keystore "$KS_PATH" \
               -alias "$KEY_ALIAS" \
               -storepass:env KS_PASS \
-              > "$RUNNER_TEMP/key-check.txt" 2>/dev/null; then
+              > "$RUNNER_TEMP/keystore-check.txt" 2>/dev/null; then
 
               DETECTED_TYPE="$TYPE"
               break
             fi
+
           done
 
-          rm -f "$RUNNER_TEMP/key-check.txt"
+          rm -f "$RUNNER_TEMP/keystore-check.txt"
 
           if [ -z "$DETECTED_TYPE" ]; then
-            echo "ERROR: Keystore could not be opened."
-            echo "Check original Keystore, password and alias."
+            echo "ERROR: Cannot open original Keystore."
+            echo "Check Keystore file, password and alias."
             exit 1
           fi
 
@@ -346,10 +293,10 @@ jobs:
 
           echo "Original Keystore verified: $DETECTED_TYPE"
 
-      # 6. Firebase
-      - name: Restore and Verify Firebase Configuration
+      # 8. Firebase
+      - name: Restore Firebase Configuration
         env:
-          FIREBASE_JSON: ${{ secrets.GOOGLE_SERVICES_JSON }}
+          FIREBASE_RAW: ${{ secrets.GOOGLE_SERVICES_JSON }}
           FIREBASE_B64: ${{ secrets.GOOGLE_SERVICES_JSON_BASE64 }}
         shell: bash
         run: |
@@ -360,14 +307,11 @@ jobs:
 
           mkdir -p "$DIR/app"
 
-          if [ -n "$FIREBASE_JSON" ]; then
-            printf '%s' "$FIREBASE_JSON" > "$TARGET"
-          elif [ -n "$FIREBASE_B64" ]; then
+          if [ -n "$FIREBASE_RAW" ]; then
+            printf '%s' "$FIREBASE_RAW" > "$TARGET"
+          else
             printf '%s' "$FIREBASE_B64" |
               base64 --decode > "$TARGET"
-          else
-            echo "ERROR: Firebase Secret missing."
-            exit 1
           fi
 
           python3 - "$TARGET" <<'PY'
@@ -387,18 +331,17 @@ jobs:
               raise SystemExit("Wrong Firebase project.")
 
           if "com.bondhuai.app" not in packages:
-              raise SystemExit("Wrong Android package.")
+              raise SystemExit("Wrong Firebase package.")
 
-          print("Firebase verified.")
+          print("Firebase project and package verified.")
           PY
 
-      # 7. Gradle
+      # 9. Gradle
       - name: Setup Gradle
         uses: gradle/actions/setup-gradle@v4
 
       - name: Verify Gradle Wrapper
         working-directory: ${{ steps.project.outputs.dir }}
-        shell: bash
         run: |
           set -euo pipefail
 
@@ -406,12 +349,12 @@ jobs:
 
           ./gradlew --version
 
-      # 8. Safe automatic version
+      # 10. Safe version calculation
       - name: Calculate Next Version
         id: version
         env:
           GITHUB_REPOSITORY: ${{ github.repository }}
-          VERSION_OVERRIDE: ${{ inputs.version_name }}
+          OVERRIDE_NAME: ${{ inputs.version_name }}
         shell: bash
         run: |
           set -euo pipefail
@@ -420,8 +363,8 @@ jobs:
 
           ARGS=()
 
-          if [ -n "$VERSION_OVERRIDE" ]; then
-            ARGS+=(--override-name "$VERSION_OVERRIDE")
+          if [ -n "$OVERRIDE_NAME" ]; then
+            ARGS+=(--override-name "$OVERRIDE_NAME")
           fi
 
           python3 "$DIR/scripts/next-version.py" \
@@ -430,9 +373,9 @@ jobs:
             --github-output "$GITHUB_OUTPUT" \
             "${ARGS[@]}"
 
-          echo "Version calculation verified."
+          echo "Automatic version calculation successful."
 
-      # 9. Optional website URL update
+      # 11. Optional website URL
       - name: Update Website URL If Requested
         env:
           CUSTOM_URL: ${{ inputs.web_url }}
@@ -441,7 +384,7 @@ jobs:
           set -euo pipefail
 
           if [ -z "$CUSTOM_URL" ]; then
-            echo "Existing website URL preserved."
+            echo "Keeping existing website URL."
             exit 0
           fi
 
@@ -459,8 +402,8 @@ jobs:
           root = Path("${{ steps.project.outputs.dir }}")
 
           for path in [
-              root / "app-config.json",
-              root / "app/src/main/assets/app-config.json"
+              root / "app/src/main/assets/app-config.json",
+              root / "app-config.json"
           ]:
               if path.exists():
                   data = json.loads(path.read_text(encoding="utf-8"))
@@ -473,7 +416,7 @@ jobs:
           print("Website URL updated.")
           PY
 
-      # 10. Build release APK
+      # 12. Signed release build
       - name: Build Signed Release APK
         id: build
         working-directory: ${{ steps.project.outputs.dir }}
@@ -498,14 +441,14 @@ jobs:
           APK="app/build/outputs/apk/release/app-release.apk"
 
           if [ ! -s "$APK" ]; then
-            echo "ERROR: Release APK not generated."
+            echo "ERROR: Release APK not found."
             exit 1
           fi
 
-          echo "Release APK generated."
+          echo "Signed release APK generated."
           ls -lh "$APK"
 
-      # 11. Verify update compatibility
+      # 13. Update compatibility
       - name: Verify APK Update Compatibility
         working-directory: ${{ steps.project.outputs.dir }}
         env:
@@ -522,7 +465,7 @@ jobs:
             --expected-cert "${{ steps.signing.outputs.expected_cert }}" \
             --require-release
 
-      # 12. Verify Android APK signature
+      # 14. Final Android signature verification
       - name: Verify Final APK Signature
         working-directory: ${{ steps.project.outputs.dir }}
         shell: bash
@@ -541,20 +484,16 @@ jobs:
             tr -d ':[:space:]'
           )"
 
-          EXPECTED="$(
-            printf '%s' "${{ steps.signing.outputs.expected_cert }}" |
-            tr '[:lower:]' '[:upper:]' |
-            tr -d ':[:space:]'
-          )"
+          EXPECTED="${{ steps.signing.outputs.expected_cert }}"
 
           if [ "$ACTUAL" != "$EXPECTED" ]; then
-            echo "ERROR: Final APK signing mismatch."
+            echo "ERROR: Final APK certificate mismatch."
             exit 1
           fi
 
           echo "Final APK signature verified."
 
-      # 13. Prepare release files
+      # 15. Stage APK and clean source ZIP
       - name: Prepare Release Files
         id: stage
         shell: bash
@@ -574,12 +513,14 @@ jobs:
           echo "apk_name=$APK_NAME" >> "$GITHUB_OUTPUT"
           echo "apk_path=build-artifacts/$APK_NAME" >> "$GITHUB_OUTPUT"
 
+          export PROJECT_DIR="$DIR"
+
           python3 - <<'PY'
           import os, zipfile
           from pathlib import Path
 
-          source = Path("${{ steps.project.outputs.dir }}")
-          output = Path("build-artifacts/bondhu-ai-android-studio.zip")
+          source = Path(os.environ["PROJECT_DIR"])
+          output = Path("build-artifacts/bondhu-ai-android-studio-project.zip")
 
           excluded_dirs = {
               ".git", ".gradle", ".idea",
@@ -619,7 +560,6 @@ jobs:
                           continue
 
                       relative = path.relative_to(source)
-
                       z.write(path, relative.as_posix())
 
           with zipfile.ZipFile(output) as z:
@@ -640,13 +580,13 @@ jobs:
 
               for item in required:
                   if item not in names:
-                      raise SystemExit("Missing file: " + item)
+                      raise SystemExit("Missing project file: " + item)
 
-          print("Clean Android Studio ZIP verified.")
+          print("Android Studio ZIP verified.")
           PY
 
-      # 14. Version manifest
-      - name: Generate Version JSON and SHA-256
+      # 16. Version JSON and APK hash
+      - name: Generate Version JSON
         id: manifest
         shell: bash
         run: |
@@ -680,34 +620,34 @@ jobs:
               "download_url": url,
               "sha256": sha,
               "signingCertSha256": cert,
-              "releaseNotes": "Bondhu AI signed update " + version,
+              "releaseNotes": "Bondhu AI official signed update " + version,
               "publishedAt": datetime.datetime.now(
                   datetime.timezone.utc
               ).isoformat()
           }
 
-          with open("build-artifacts/version.json", "w") as f:
+          with open("build-artifacts/version.json", "w", encoding="utf-8") as f:
               json.dump(data, f, indent=2, ensure_ascii=False)
               f.write("\n")
 
-          print("Version manifest created.")
+          print("Version JSON generated.")
           PY
 
           echo "apk_sha256=$SHA" >> "$GITHUB_OUTPUT"
 
-      # 15. Upload artifacts
-      - name: Upload Verified APK and Project ZIP
+      # 17. Upload artifacts
+      - name: Upload Verified Build Artifacts
         uses: actions/upload-artifact@v4
         with:
           name: Bondhu-AI-v${{ steps.version.outputs.next_version_name }}-b${{ steps.version.outputs.next_version_code }}
           path: |
             ${{ steps.stage.outputs.apk_path }}
             build-artifacts/version.json
-            build-artifacts/bondhu-ai-android-studio.zip
+            build-artifacts/bondhu-ai-android-studio-project.zip
           if-no-files-found: error
           retention-days: 30
 
-      # 16. Publish GitHub Release
+      # 18. Publish GitHub Release
       - name: Publish Official GitHub Release
         uses: softprops/action-gh-release@v2
         with:
@@ -719,7 +659,7 @@ jobs:
           files: |
             ${{ steps.stage.outputs.apk_path }}
             build-artifacts/version.json
-            build-artifacts/bondhu-ai-android-studio.zip
+            build-artifacts/bondhu-ai-android-studio-project.zip
           body: |
             Bondhu AI Official Signed Release
 
@@ -735,9 +675,9 @@ jobs:
             Signing Certificate:
             ${{ steps.signing.outputs.expected_cert }}
 
-            Package, signature and version checks completed.
+            Package, version and signing verification completed.
 
-      # 17. Cleanup
+      # 19. Cleanup
       - name: Cleanup Temporary Signing Files
         if: always()
         shell: bash
